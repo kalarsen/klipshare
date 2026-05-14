@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Klipshare
+Comment=Clipboard sync to macOS via shared folder
+Exec=/usr/bin/klipshare
+Icon=klipshare
+Categories=Utility;
+StartupNotify=false
+NoDisplay=false

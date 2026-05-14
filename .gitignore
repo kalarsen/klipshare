@@ -10,7 +10,6 @@ env/
 # Build artifacts
 dist/
 build/
-*.spec
 
 # OS
 .DS_Store

@@ -101,6 +101,58 @@ Copy anything on Linux — text, images, or files — and it will appear on the 
 
 ---
 
+---
+
+## Building Standalone Executables
+
+### Linux — Executable + .deb package
+
+> Must be run on Linux.
+
+```bash
+# Build the standalone executable (dist/klipshare/klipshare)
+./build_linux.sh
+
+# Optionally package as a .deb (run after build_linux.sh)
+./build_deb.sh              # produces dist/klipshare_0.1.0_amd64.deb
+./build_deb.sh 0.2.0        # optional: pass a custom version number
+```
+
+Install / uninstall the .deb:
+
+```bash
+sudo apt install ./dist/klipshare_0.1.0_amd64.deb
+sudo apt remove klipshare
+```
+
+The package installs:
+- `/usr/lib/klipshare/` — self-contained app bundle
+- `/usr/bin/klipshare` — launcher on `$PATH`
+- `/usr/share/applications/klipshare.desktop` — application menu entry
+
+### macOS — .app bundle
+
+> Must be run on macOS. PyInstaller does not cross-compile.
+
+```bash
+# Build dist/Klipshare.app
+./build_app.sh
+
+# Run
+open dist/Klipshare.app
+
+# Install system-wide
+cp -R dist/Klipshare.app /Applications/
+```
+
+**First-launch Gatekeeper note** (unsigned app): if macOS blocks it, run once:
+
+```bash
+xattr -cr dist/Klipshare.app
+```
+
+---
+
 ## Tech Stack
 
 | Layer | Library |
