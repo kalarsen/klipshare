@@ -1,0 +1,32 @@
+"""Klipshare entry point — detects platform and launches the appropriate app."""
+
+from __future__ import annotations
+
+import sys
+
+from PySide6.QtWidgets import QApplication
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Klipshare")
+    app.setOrganizationName("klipshare")
+    app.setQuitOnLastWindowClosed(False)
+
+    if sys.platform.startswith("linux"):
+        from app_linux import LinuxApp
+        klipshare = LinuxApp(app)
+    elif sys.platform == "darwin":
+        from app_mac import MacApp
+        klipshare = MacApp(app)
+    else:
+        print(f"Unsupported platform: {sys.platform}", file=sys.stderr)
+        sys.exit(1)
+
+    exit_code = app.exec()
+    klipshare.shutdown()
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

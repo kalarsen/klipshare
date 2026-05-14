@@ -1,0 +1,79 @@
+"""Linux clipboard watcher: polls QClipboard and emits a signal on change."""
+
+from __future__ import annotations
+
+import hashlib
+
+from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtGui import QClipboard, QGuiApplication, QImage
+
+
+class ClipboardWatcher(QObject):
+    """Polls the system clipboard at a fixed interval.
+
+    Emits ``changed(content_type, data)`` when the clipboard content changes:
+      - content_type == "text"  → data is str
+      - content_type == "image" → data is QImage
+      - content_type == "urls"  → data is list[str]  (file URIs)
+    """
+
+    changed = Signal(str, object)
+
+    def __init__(self, poll_interval_ms: int = 500, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._interval = poll_interval_ms
+        self._last_hash: str = ""
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll)
+
+    def start(self) -> None:
+        self._timer.start(self._interval)
+
+    def stop(self) -> None:
+        self._timer.stop()
+
+    def set_interval(self, ms: int) -> None:
+        self._interval = ms
+        if self._timer.isActive():
+            self._timer.setInterval(ms)
+
+    # ------------------------------------------------------------------
+    # Internal
+    # ------------------------------------------------------------------
+
+    def _poll(self) -> None:
+        clipboard: QClipboard = QGuiApplication.clipboard()
+        mime = clipboard.mimeData()
+        if mime is None:
+            return
+
+        content_type, data, digest = self._extract(mime)
+        if digest and digest != self._last_hash:
+            self._last_hash = digest
+            if content_type:
+                self.changed.emit(content_type, data)
+
+    @staticmethod
+    def _extract(mime) -> tuple[str, object, str]:
+        """Return (type, data, hash) for the current mime data."""
+        if mime.hasImage():
+            image: QImage = mime.imageData()
+            if image and not image.isNull():
+                # Hash the raw bytes for change detection
+                bits = image.bits()
+                digest = hashlib.md5(bytes(bits)).hexdigest()
+                return "image", image, digest
+
+        if mime.hasUrls():
+            urls = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
+            if urls:
+                digest = hashlib.md5("|".join(urls).encode()).hexdigest()
+                return "urls", urls, digest
+
+        if mime.hasText():
+            text = mime.text()
+            if text:
+                digest = hashlib.md5(text.encode()).hexdigest()
+                return "text", text, digest
+
+        return "", None, ""
