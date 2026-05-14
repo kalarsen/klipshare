@@ -8,8 +8,12 @@ from PySide6.QtWidgets import QApplication
 from clipboard.watcher import ClipboardWatcher
 from config.store import ConfigStore
 from folder.writer import FolderWriter
+from ui.log_bus import LogBus
+from ui.log_window import LogWindow
 from ui.settings_dialog import SettingsDialog
 from ui.tray import KlipTray
+
+_log = LogBus.instance
 
 
 class LinuxApp(QObject):
@@ -19,6 +23,7 @@ class LinuxApp(QObject):
         super().__init__(app)
         self._app = app
         self._config = ConfigStore()
+        self._log_window = LogWindow()
 
         self._writer = FolderWriter(self._config.get("output_folder"))
         self._watcher = ClipboardWatcher(
@@ -29,9 +34,10 @@ class LinuxApp(QObject):
         self._watcher.changed.connect(self._on_clipboard_changed)
         self._watcher.start()
 
+        _log().log("LinuxApp: started")
+
         output_folder = self._config.get("output_folder")
         if not output_folder:
-            # Prompt for settings on first run
             self._open_settings()
 
     # ------------------------------------------------------------------
@@ -40,6 +46,7 @@ class LinuxApp(QObject):
 
     @Slot(str, object)
     def _on_clipboard_changed(self, content_type: str, data: object) -> None:
+        _log().log(f"LinuxApp: clipboard changed type={content_type!r}")
         if content_type == "text":
             self._writer.write_text(data)
         elif content_type == "image":
@@ -54,10 +61,14 @@ class LinuxApp(QObject):
             self._tray.set_active(True, f"Klipshare — sent {label}")
 
     def _open_settings(self) -> None:
-        dlg = SettingsDialog(self._config)
+        dlg = SettingsDialog(
+            self._config,
+            on_show_log=self._log_window.show_and_raise,
+        )
         if dlg.exec():
             self._writer.set_folder(self._config.get("output_folder"))
             self._watcher.set_interval(self._config.get("poll_interval_ms"))
 
     def shutdown(self) -> None:
+        _log().log("LinuxApp: shutting down")
         self._watcher.stop()

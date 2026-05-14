@@ -7,6 +7,10 @@ import hashlib
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QClipboard, QGuiApplication, QImage
 
+from ui.log_bus import LogBus
+
+_log = LogBus.instance
+
 
 class ClipboardWatcher(QObject):
     """Polls the system clipboard at a fixed interval.
@@ -27,9 +31,11 @@ class ClipboardWatcher(QObject):
         self._timer.timeout.connect(self._poll)
 
     def start(self) -> None:
+        _log().log(f"ClipboardWatcher: started (poll interval {self._interval}ms)")
         self._timer.start(self._interval)
 
     def stop(self) -> None:
+        _log().log("ClipboardWatcher: stopped")
         self._timer.stop()
 
     def set_interval(self, ms: int) -> None:
@@ -51,6 +57,7 @@ class ClipboardWatcher(QObject):
         if digest and digest != self._last_hash:
             self._last_hash = digest
             if content_type:
+                _log().log(f"ClipboardWatcher: change detected — type={content_type}")
                 self.changed.emit(content_type, data)
 
     @staticmethod

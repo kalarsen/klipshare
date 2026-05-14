@@ -9,6 +9,10 @@ from pathlib import Path
 
 from PySide6.QtGui import QImage
 
+from ui.log_bus import LogBus
+
+_log = LogBus.instance
+
 
 class FolderWriter:
     """Writes clipboard content to a shared folder using atomic rename."""
@@ -18,6 +22,7 @@ class FolderWriter:
 
     def set_folder(self, folder: str) -> None:
         self._folder = Path(folder) if folder else None
+        _log().log(f"FolderWriter: folder set to '{self._folder}'")
 
     # ------------------------------------------------------------------
     # Public write methods
@@ -25,12 +30,15 @@ class FolderWriter:
 
     def write_text(self, text: str) -> None:
         if not self._ready():
+            _log().log("FolderWriter: write_text skipped — folder not ready")
             return
         data = text.encode("utf-8")
+        _log().log(f"FolderWriter: writing text ({len(data)} bytes)")
         self._write_atomic("klip.txt", data, content_type="text", mime="text/plain")
 
     def write_image(self, image: QImage) -> None:
         if not self._ready():
+            _log().log("FolderWriter: write_image skipped — folder not ready")
             return
         buf = BytesIO()
         # Convert QImage → PNG bytes via Pillow
@@ -40,20 +48,25 @@ class FolderWriter:
         ptr = image.bits()
         pil = PilImage.frombytes("RGBA", (width, height), bytes(ptr))
         pil.save(buf, format="PNG")
-        self._write_atomic("klip.png", buf.getvalue(), content_type="image", mime="image/png")
+        data = buf.getvalue()
+        _log().log(f"FolderWriter: writing image ({width}x{height}, {len(data)} bytes)")
+        self._write_atomic("klip.png", data, content_type="image", mime="image/png")
 
     def write_files(self, paths: list[str]) -> None:
         """Copy the first file into the shared folder (keep original name)."""
         if not self._ready() or not paths:
+            _log().log("FolderWriter: write_files skipped — folder not ready or no paths")
             return
         src = Path(paths[0])
         if not src.exists():
+            _log().log(f"FolderWriter: source file not found: {src}")
             return
         dest_name = "klip" + src.suffix
         dest_tmp = self._folder / (dest_name + ".tmp")
         dest_final = self._folder / dest_name
         shutil.copy2(src, dest_tmp)
         dest_tmp.rename(dest_final)
+        _log().log(f"FolderWriter: wrote file {src.name} as {dest_name}")
         self._write_meta(
             dest_name,
             content_type="file",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from typing import Callable
 
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -26,11 +27,19 @@ class SettingsDialog(QDialog):
 
     On Linux: shows output_folder + poll_interval_ms + show_notifications.
     On macOS:  shows watch_folder + show_notifications.
+
+    Pass ``on_show_log`` to wire up the "View Debug Log" button.
     """
 
-    def __init__(self, config: ConfigStore, parent=None) -> None:
+    def __init__(
+        self,
+        config: ConfigStore,
+        on_show_log: Callable | None = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._config = config
+        self._on_show_log = on_show_log
         self.setWindowTitle("Klipshare — Settings")
         self.setMinimumWidth(480)
         self._build_ui()
@@ -77,6 +86,12 @@ class SettingsDialog(QDialog):
         self._notif_check = QCheckBox("Show sync notifications")
         self._notif_check.setChecked(self._config.get("show_notifications"))
         form.addRow("", self._notif_check)
+
+        # Debug log button
+        if self._on_show_log is not None:
+            log_btn = QPushButton("View Debug Log…")
+            log_btn.clicked.connect(self._on_show_log)
+            form.addRow("", log_btn)
 
         # Buttons
         buttons = QDialogButtonBox(

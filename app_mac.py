@@ -9,8 +9,12 @@ from PySide6.QtWidgets import QApplication
 from clipboard.writer import ClipboardWriter
 from config.store import ConfigStore
 from folder.watcher import FolderWatcher
+from ui.log_bus import LogBus
+from ui.log_window import LogWindow
 from ui.settings_dialog import SettingsDialog
 from ui.tray import KlipTray
+
+_log = LogBus.instance
 
 
 class MacApp(QObject):
@@ -20,6 +24,7 @@ class MacApp(QObject):
         super().__init__(app)
         self._app = app
         self._config = ConfigStore()
+        self._log_window = LogWindow()
 
         self._watcher = FolderWatcher(self._config.get("watch_folder"))
         self._tray = KlipTray(app, on_settings=self._open_settings, parent=self)
@@ -27,9 +32,10 @@ class MacApp(QObject):
         self._watcher.content_received.connect(self._on_content_received)
         self._watcher.start()
 
+        _log().log("MacApp: started")
+
         watch_folder = self._config.get("watch_folder")
         if not watch_folder:
-            # Prompt for settings on first run
             self._open_settings()
 
     # ------------------------------------------------------------------
@@ -38,6 +44,7 @@ class MacApp(QObject):
 
     @Slot(str, object)
     def _on_content_received(self, content_type: str, data: object) -> None:
+        _log().log(f"MacApp: received content type={content_type!r}")
         if content_type == "text":
             ClipboardWriter.write_text(data)
         elif content_type == "image":
@@ -53,9 +60,13 @@ class MacApp(QObject):
             self._tray.notify("Klipshare", f"Clipboard updated ({label})")
 
     def _open_settings(self) -> None:
-        dlg = SettingsDialog(self._config)
+        dlg = SettingsDialog(
+            self._config,
+            on_show_log=self._log_window.show_and_raise,
+        )
         if dlg.exec():
             self._watcher.set_folder(self._config.get("watch_folder"))
 
     def shutdown(self) -> None:
+        _log().log("MacApp: shutting down")
         self._watcher.stop()
