@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for macOS (.app bundle, tray-only / no Dock icon)
 
+import sys
+sys.path.insert(0, SPECPATH)
 from version import __version__
 
 block_cipher = None
