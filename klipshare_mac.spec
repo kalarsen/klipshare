@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for macOS (.app bundle, tray-only / no Dock icon)
 
+from version import __version__
+
 block_cipher = None
 
 a = Analysis(
@@ -65,7 +67,7 @@ app = BUNDLE(
         # Hide from Dock; show only in the system tray / menu bar
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
-        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleShortVersionString": __version__,
         "CFBundleVersion": "1",
         "NSHumanReadableCopyright": "",
     },

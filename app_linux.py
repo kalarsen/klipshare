@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, Slot
+from PySide6.QtCore import QObject, QTimer, Slot
 from PySide6.QtWidgets import QApplication
 
 from clipboard.watcher import ClipboardWatcher
@@ -25,7 +25,10 @@ class LinuxApp(QObject):
         self._config = ConfigStore()
         self._log_window = LogWindow()
 
-        self._writer = FolderWriter(self._config.get("output_folder"))
+        self._writer = FolderWriter(
+            self._config.get("output_folder"),
+            on_error=self._on_folder_error,
+        )
         self._watcher = ClipboardWatcher(
             poll_interval_ms=self._config.get("poll_interval_ms")
         )
@@ -33,6 +36,11 @@ class LinuxApp(QObject):
 
         self._watcher.changed.connect(self._on_clipboard_changed)
         self._watcher.start()
+
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(5000)
+        self._health_timer.timeout.connect(self._check_folder_health)
+        self._health_timer.start()
 
         _log().log("LinuxApp: started")
 
@@ -60,6 +68,16 @@ class LinuxApp(QObject):
             )
             self._tray.set_active(True, f"Klipshare — sent {label}")
 
+    def _on_folder_error(self, exc: Exception) -> None:
+        _log().log(f"LinuxApp: folder error — {exc}")
+        self._tray.set_error(True)
+
+    def _check_folder_health(self) -> None:
+        accessible = self._writer.is_accessible()
+        if not accessible:
+            _log().log("LinuxApp: output folder not accessible")
+        self._tray.set_error(not accessible)
+
     def _open_settings(self) -> None:
         dlg = SettingsDialog(
             self._config,
@@ -71,4 +89,5 @@ class LinuxApp(QObject):
 
     def shutdown(self) -> None:
         _log().log("LinuxApp: shutting down")
+        self._health_timer.stop()
         self._watcher.stop()

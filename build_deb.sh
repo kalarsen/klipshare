@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-$(python3 -c 'from version import __version__; print(__version__)')}"
 ARCH="amd64"
 PKG_NAME="klipshare_${VERSION}_${ARCH}"
 BUNDLE_DIR="dist/klipshare"

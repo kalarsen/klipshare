@@ -7,6 +7,7 @@ filesystem event APIs (FSEvents on macOS, inotify on Linux) are unavailable.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
@@ -90,6 +91,14 @@ class FolderWatcher(QObject):
             self._observer.stop()
             self._observer.join()
             self._observer = None
+
+    def is_accessible(self) -> bool:
+        """Return True if the watched folder exists and is readable."""
+        return (
+            self._folder is not None
+            and self._folder.is_dir()
+            and os.access(self._folder, os.R_OK)
+        )
 
     # ------------------------------------------------------------------
     # Internal (called from PollingObserver thread)

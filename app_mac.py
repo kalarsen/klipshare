@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, Slot
+from PySide6.QtCore import QObject, QTimer, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
@@ -31,6 +31,11 @@ class MacApp(QObject):
 
         self._watcher.content_received.connect(self._on_content_received)
         self._watcher.start()
+
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(5000)
+        self._health_timer.timeout.connect(self._check_folder_health)
+        self._health_timer.start()
 
         _log().log("MacApp: started")
 
@@ -67,6 +72,13 @@ class MacApp(QObject):
         if dlg.exec():
             self._watcher.set_folder(self._config.get("watch_folder"))
 
+    def _check_folder_health(self) -> None:
+        accessible = self._watcher.is_accessible()
+        if not accessible:
+            _log().log("MacApp: watch folder not accessible")
+        self._tray.set_error(not accessible)
+
     def shutdown(self) -> None:
         _log().log("MacApp: shutting down")
+        self._health_timer.stop()
         self._watcher.stop()
