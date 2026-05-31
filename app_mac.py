@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QTimer, Slot
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
@@ -20,6 +20,10 @@ _log = LogBus.instance
 class MacApp(QObject):
     """Receiver side: shared folder → clipboard."""
 
+    # Delivers the health-check result from the watcher's polling thread back
+    # to the main thread without blocking it.
+    _health_result = Signal(bool)
+
     def __init__(self, app: QApplication) -> None:
         super().__init__(app)
         self._app = app
@@ -32,6 +36,7 @@ class MacApp(QObject):
         self._watcher.content_received.connect(self._on_content_received)
         self._watcher.start()
 
+        self._health_result.connect(self._apply_health_result)
         self._health_timer = QTimer(self)
         self._health_timer.setInterval(5000)
         self._health_timer.timeout.connect(self._check_folder_health)
@@ -53,7 +58,13 @@ class MacApp(QObject):
         if content_type == "text":
             ClipboardWriter.write_text(data)
         elif content_type == "image":
-            ClipboardWriter.write_image(data)
+            # data is raw PNG bytes from FolderWatcher; construct QImage here on
+            # the main thread where Qt GUI operations are safe.
+            image = QImage()
+            if image.loadFromData(data, "PNG"):
+                ClipboardWriter.write_image(image)
+            else:
+                _log().log("MacApp: failed to decode image bytes into QImage")
         elif content_type == "file":
             ClipboardWriter.write_file(data)
 
@@ -73,7 +84,22 @@ class MacApp(QObject):
             self._watcher.set_folder(self._config.get("watch_folder"))
 
     def _check_folder_health(self) -> None:
-        accessible = self._watcher.is_accessible()
+        """Submit a non-blocking accessibility check to a background thread."""
+        from concurrent.futures import ThreadPoolExecutor
+        executor = getattr(self, "_health_executor", None)
+        if executor is None:
+            self._health_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="klip-mac-health"
+            )
+            executor = self._health_executor
+        executor.submit(self._health_check_bg)
+
+    def _health_check_bg(self) -> None:
+        result = self._watcher.is_accessible()
+        self._health_result.emit(result)
+
+    @Slot(bool)
+    def _apply_health_result(self, accessible: bool) -> None:
         if not accessible:
             _log().log("MacApp: watch folder not accessible")
         self._tray.set_error(not accessible)
@@ -81,4 +107,7 @@ class MacApp(QObject):
     def shutdown(self) -> None:
         _log().log("MacApp: shutting down")
         self._health_timer.stop()
+        executor = getattr(self, "_health_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False)
         self._watcher.stop()

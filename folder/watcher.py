@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QImage
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers.polling import PollingObserver
 
@@ -46,8 +45,12 @@ class FolderWatcher(QObject):
 
     Emits ``content_received(content_type, data)`` where:
       - content_type == "text"  → data is str
-      - content_type == "image" → data is QImage
+      - content_type == "image" → data is bytes (raw PNG file bytes)
       - content_type == "file"  → data is str (absolute path to the local file)
+
+    Note: image data is emitted as raw bytes (not QImage) because QImage must
+    only be constructed on the Qt main thread.  Receivers should create the
+    QImage themselves on the main thread.
     """
 
     content_received = Signal(str, object)
@@ -55,6 +58,9 @@ class FolderWatcher(QObject):
     # Poll the shared folder every second — fast enough for clipboard sync
     # and works on all filesystem types including SMB.
     POLL_INTERVAL_S = 1.0
+
+    # Seconds to wait for the PollingObserver thread to exit on stop().
+    _JOIN_TIMEOUT_S = 5.0
 
     def __init__(self, folder: str = "", parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -89,7 +95,9 @@ class FolderWatcher(QObject):
         if self._observer:
             _log().log("Watcher: stopping observer")
             self._observer.stop()
-            self._observer.join()
+            self._observer.join(timeout=self._JOIN_TIMEOUT_S)
+            if self._observer.is_alive():
+                _log().log("Watcher: observer thread did not stop within timeout — continuing")
             self._observer = None
 
     def is_accessible(self) -> bool:
@@ -130,12 +138,14 @@ class FolderWatcher(QObject):
                 _log().log(f"Watcher: could not read text content — {exc}")
 
         elif content_type == "image":
-            image = QImage(str(content_path))
-            if image.isNull():
-                _log().log(f"Watcher: failed to load image from {content_path}")
-            else:
-                _log().log(f"Watcher: emitting image ({image.width()}x{image.height()})")
-                self.content_received.emit("image", image)
+            # Read the raw PNG bytes on the background thread.
+            # The receiver must construct QImage on the main thread.
+            try:
+                image_bytes = content_path.read_bytes()
+                _log().log(f"Watcher: emitting image bytes ({len(image_bytes)} bytes)")
+                self.content_received.emit("image", image_bytes)
+            except OSError as exc:
+                _log().log(f"Watcher: could not read image content — {exc}")
 
         elif content_type == "file":
             if content_path.exists():

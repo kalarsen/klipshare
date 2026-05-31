@@ -30,6 +30,7 @@ class LogWindow(QWidget):
         self._text = QPlainTextEdit()
         self._text.setReadOnly(True)
         self._text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._text.setMaximumBlockCount(2000)
         font = self._text.font()
         font.setFamily("Monospace")
         font.setPointSize(10)

@@ -66,9 +66,16 @@ class ClipboardWatcher(QObject):
         if mime.hasImage():
             image: QImage = mime.imageData()
             if image and not image.isNull():
-                # Hash the raw bytes for change detection
+                # Build a cheap hash from image dimensions + a fixed-size sample
+                # of the raw pixels.  Copying the full bitmap (potentially 30+ MB
+                # for a 4K screenshot) on every poll tick would stall the main
+                # thread; sampling ~4 KB is sufficient for reliable change detection.
                 bits = image.bits()
-                digest = hashlib.md5(bytes(bits)).hexdigest()
+                total = len(bits)
+                step = max(1, total // 1024)  # ~1024 samples regardless of image size
+                sample = bytes(bits[i] for i in range(0, total, step))
+                header = f"{image.width()}x{image.height()}x{total}".encode()
+                digest = hashlib.md5(header + sample).hexdigest()
                 return "image", image, digest
 
         if mime.hasUrls():
