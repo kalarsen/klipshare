@@ -2,13 +2,16 @@
 
 All public write methods and is_accessible() are non-blocking — they submit work
 to a single-threaded executor so the Qt main thread is never stalled by network I/O.
+
+File I/O on the shared (SMB) folder is performed via subprocess calls with
+timeouts so that a hung mount never blocks a worker thread permanently.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import shutil
+import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -16,11 +19,18 @@ from io import BytesIO
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QImage
 
 from ui.log_bus import LogBus
 
 _log = LogBus.instance
+
+# Timeouts for subprocess-based I/O on the shared mount (seconds)
+_ACCESS_TIMEOUT_S = 5
+_COPY_TIMEOUT_S = 15
+_MOVE_TIMEOUT_S = 10
+
+# Local file operations are fast; this is just a safety net.
+_LOCAL_IO_TIMEOUT_S = 5
 
 
 class FolderWriter(QObject):
@@ -30,8 +40,8 @@ class FolderWriter(QObject):
     blocked by slow SMB/network operations.
     """
 
-    # Emitted on the main thread when a write fails.
     error = Signal(Exception)
+    write_succeeded = Signal(str)
 
     def __init__(
         self,
@@ -41,31 +51,37 @@ class FolderWriter(QObject):
     ) -> None:
         super().__init__(parent)
         self._folder = Path(folder) if folder else None
-        # Single-threaded executor: writes are serialized, no concurrent file ops.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="klip-writer")
-        # Separate executor for health checks so a blocking SMB stat never
-        # stalls the write queue.
         self._health_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="klip-health")
+        self._last_successful_ts: float = time.monotonic()
         if on_error is not None:
             self.error.connect(on_error)
+
+    @property
+    def last_successful_ts(self) -> float:
+        return self._last_successful_ts
 
     def set_folder(self, folder: str) -> None:
         self._folder = Path(folder) if folder else None
         _log().log(f"FolderWriter: folder set to '{self._folder}'")
 
+    def recreate_executors(self) -> None:
+        self._executor.shutdown(wait=False)
+        self._health_executor.shutdown(wait=False)
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="klip-writer")
+        self._health_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="klip-health")
+        _log().log("FolderWriter: executors recreated")
+
     # ------------------------------------------------------------------
-    # Public write methods — all non-blocking, submitted to worker thread
+    # Public write methods — non-blocking, submitted to worker thread
     # ------------------------------------------------------------------
 
     def write_text(self, text: str) -> None:
         self._executor.submit(self._write_text_bg, text)
 
-    def write_image(self, image: QImage) -> None:
-        # Convert QImage → raw bytes on the main thread (safe, fast) before
-        # handing off to the worker, which does the slow PNG compression + write.
-        image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    def write_image(self, image) -> None:
+        image = image.convertToFormat(image.Format.Format_RGBA8888)
         width, height = image.width(), image.height()
-        # bits() returns a memoryview; copy it immediately while still on main thread.
         raw_bytes = bytes(image.bits())
         self._executor.submit(self._write_image_bg, raw_bytes, width, height)
 
@@ -73,12 +89,6 @@ class FolderWriter(QObject):
         self._executor.submit(self._write_files_bg, paths)
 
     def is_accessible_async(self, callback: Callable[[bool], None]) -> None:
-        """Submit an is_accessible check; invoke callback(result) on the health thread.
-
-        Uses a dedicated executor so a blocking SMB stat never stalls the write queue.
-        The caller is responsible for posting the result back to the main thread
-        if needed (see app_linux.py which uses a Signal for this).
-        """
         self._health_executor.submit(self._check_accessible_bg, callback)
 
     # ------------------------------------------------------------------
@@ -90,7 +100,8 @@ class FolderWriter(QObject):
             return
         data = text.encode("utf-8")
         _log().log(f"FolderWriter: writing text ({len(data)} bytes)")
-        self._write_atomic("klip.txt", data, content_type="text", mime="text/plain")
+        if self._write_atomic("klip.txt", data):
+            self._write_meta("klip.txt", content_type="text", mime="text/plain")
 
     def _write_image_bg(self, raw_bytes: bytes, width: int, height: int) -> None:
         if not self._wait_for_accessible():
@@ -101,10 +112,10 @@ class FolderWriter(QObject):
         pil.save(buf, format="PNG")
         data = buf.getvalue()
         _log().log(f"FolderWriter: writing image ({width}x{height}, {len(data)} bytes)")
-        self._write_atomic("klip.png", data, content_type="image", mime="image/png")
+        if self._write_atomic("klip.png", data):
+            self._write_meta("klip.png", content_type="image", mime="image/png")
 
     def _write_files_bg(self, paths: list[str]) -> None:
-        """Copy the first file into the shared folder (keep original name)."""
         if not paths or not self._wait_for_accessible():
             _log().log("FolderWriter: write_files skipped — no paths or folder not ready")
             return
@@ -116,8 +127,8 @@ class FolderWriter(QObject):
         dest_tmp = self._folder / (dest_name + ".tmp")
         dest_final = self._folder / dest_name
         try:
-            shutil.copy2(src, dest_tmp)
-            dest_tmp.rename(dest_final)
+            self._subprocess_copy(src, dest_tmp, timeout=_COPY_TIMEOUT_S)
+            self._subprocess_move(dest_tmp, dest_final, timeout=_MOVE_TIMEOUT_S)
         except OSError as exc:
             _log().log(f"FolderWriter: write_files failed — {exc}")
             self._notify_error(exc)
@@ -129,21 +140,108 @@ class FolderWriter(QObject):
             mime="application/octet-stream",
             original_name=src.name,
         )
+        self._mark_success("file")
 
     def _check_accessible_bg(self, callback: Callable[[bool], None]) -> None:
         result = self._is_accessible()
         callback(result)
 
     # ------------------------------------------------------------------
-    # Internal helpers (safe to call from worker thread)
+    # Subprocess-based I/O helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _subprocess_copy(src: Path, dest: Path, timeout: float = _COPY_TIMEOUT_S) -> None:
+        try:
+            subprocess.run(
+                ["cp", str(src), str(dest)],
+                timeout=timeout, capture_output=True, check=True,
+            )
+        except subprocess.TimeoutExpired:
+            raise OSError(f"cp timed out after {timeout}s: {src} -> {dest}")
+        except subprocess.CalledProcessError as exc:
+            raise OSError(f"cp failed (exit {exc.returncode}): {src} -> {dest}")
+
+    @staticmethod
+    def _subprocess_move(src: Path, dest: Path, timeout: float = _MOVE_TIMEOUT_S) -> None:
+        try:
+            subprocess.run(
+                ["mv", str(src), str(dest)],
+                timeout=timeout, capture_output=True, check=True,
+            )
+        except subprocess.TimeoutExpired:
+            raise OSError(f"mv timed out after {timeout}s: {src} -> {dest}")
+        except subprocess.CalledProcessError as exc:
+            raise OSError(f"mv failed (exit {exc.returncode}): {src} -> {dest}")
+
+    @staticmethod
+    def _subprocess_write(path: Path, data: bytes, timeout: float = _COPY_TIMEOUT_S) -> None:
+        try:
+            subprocess.run(
+                ["dd", f"of={str(path)}", "status=none"],
+                input=data,
+                timeout=timeout, capture_output=True, check=True,
+            )
+        except subprocess.TimeoutExpired:
+            raise OSError(f"dd timed out after {timeout}s: {path}")
+        except subprocess.CalledProcessError as exc:
+            raise OSError(f"dd failed (exit {exc.returncode}): {path}")
+
+    # ------------------------------------------------------------------
+    # Atomic write with subprocess I/O
+    # ------------------------------------------------------------------
+
+    def _write_atomic(self, filename: str, data: bytes) -> bool:
+        tmp = self._folder / (filename + ".tmp")
+        final = self._folder / filename
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            local_tmp = Path(f.name)
+        try:
+            local_tmp.write_bytes(data)
+            self._subprocess_copy(local_tmp, tmp)
+            self._subprocess_move(tmp, final)
+        except OSError as exc:
+            _log().log(f"FolderWriter: write failed — {exc}")
+            self._notify_error(exc)
+            return False
+        finally:
+            local_tmp.unlink(missing_ok=True)
+        self._mark_success(filename.split(".")[0])
+        return True
+
+    def _write_meta(
+        self, filename: str, content_type: str, mime: str, original_name: str = ""
+    ) -> None:
+        meta = {
+            "type": content_type,
+            "mime": mime,
+            "file": filename,
+            "original_name": original_name,
+        }
+        meta_tmp = self._folder / "klip.meta.tmp"
+        meta_final = self._folder / "klip.meta"
+        raw = json.dumps(meta, indent=2).encode("utf-8")
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            local_tmp = Path(f.name)
+        try:
+            local_tmp.write_bytes(raw)
+            self._subprocess_copy(local_tmp, meta_tmp, timeout=_COPY_TIMEOUT_S)
+            self._subprocess_move(meta_tmp, meta_final, timeout=_MOVE_TIMEOUT_S)
+        except OSError as exc:
+            _log().log(f"FolderWriter: meta write failed — {exc}")
+            self._notify_error(exc)
+        finally:
+            local_tmp.unlink(missing_ok=True)
+
+    def _mark_success(self, content_type: str) -> None:
+        self._last_successful_ts = time.monotonic()
+        self.write_succeeded.emit(content_type)
+
+    # ------------------------------------------------------------------
+    # Internal helpers
     # ------------------------------------------------------------------
 
     def _wait_for_accessible(self, retry_delay: float = 2.0) -> bool:
-        """Return True if the folder is accessible, retrying once after *retry_delay* seconds.
-
-        If still inaccessible after the retry, emits the error signal and returns False
-        so the tray turns red and the write is dropped cleanly.
-        """
         if self._is_accessible():
             return True
         _log().log(f"FolderWriter: folder not ready — retrying in {retry_delay}s")
@@ -158,54 +256,23 @@ class FolderWriter(QObject):
         return False
 
     def _is_accessible(self) -> bool:
-        """Return True if the folder exists and is writable. Runs on worker thread."""
-        return (
-            self._folder is not None
-            and self._folder.is_dir()
-            and os.access(self._folder, os.W_OK)
-        )
+        if self._folder is None:
+            return False
+        try:
+            subprocess.run(
+                ["test", "-w", str(self._folder)],
+                timeout=_ACCESS_TIMEOUT_S, capture_output=True, check=True,
+            )
+            return True
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
+            return False
 
-    # Keep the synchronous public method for any callers that need it
-    # (e.g. initial setup checks where blocking is acceptable).
     def is_accessible(self) -> bool:
-        """Synchronous accessibility check. Do NOT call from the main thread."""
         return self._is_accessible()
 
     def shutdown(self) -> None:
-        """Shut down both executors. Call during application teardown."""
         self._executor.shutdown(wait=False)
         self._health_executor.shutdown(wait=False)
 
     def _notify_error(self, exc: Exception) -> None:
-        # Signal emission is thread-safe in Qt — it will be queued to the main thread.
         self.error.emit(exc)
-
-    def _write_atomic(self, filename: str, data: bytes, content_type: str, mime: str) -> None:
-        tmp = self._folder / (filename + ".tmp")
-        final = self._folder / filename
-        try:
-            tmp.write_bytes(data)
-            tmp.rename(final)
-        except OSError as exc:
-            _log().log(f"FolderWriter: write failed — {exc}")
-            self._notify_error(exc)
-            return
-        self._write_meta(filename, content_type=content_type, mime=mime)
-
-    def _write_meta(
-        self, filename: str, content_type: str, mime: str, original_name: str = ""
-    ) -> None:
-        meta = {
-            "type": content_type,
-            "mime": mime,
-            "file": filename,
-            "original_name": original_name,
-        }
-        meta_tmp = self._folder / "klip.meta.tmp"
-        meta_final = self._folder / "klip.meta"
-        try:
-            meta_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-            meta_tmp.rename(meta_final)
-        except OSError as exc:
-            _log().log(f"FolderWriter: meta write failed — {exc}")
-            self._notify_error(exc)

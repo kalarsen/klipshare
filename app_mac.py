@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
@@ -20,8 +22,6 @@ _log = LogBus.instance
 class MacApp(QObject):
     """Receiver side: shared folder → clipboard."""
 
-    # Delivers the health-check result from the watcher's polling thread back
-    # to the main thread without blocking it.
     _health_result = Signal(bool)
 
     def __init__(self, app: QApplication) -> None:
@@ -31,7 +31,12 @@ class MacApp(QObject):
         self._log_window = LogWindow()
 
         self._watcher = FolderWatcher(self._config.get("watch_folder"))
-        self._tray = KlipTray(app, on_settings=self._open_settings, parent=self)
+        self._tray = KlipTray(
+            app,
+            on_settings=self._open_settings,
+            on_restart=self._restart_app,
+            parent=self,
+        )
 
         self._watcher.content_received.connect(self._on_content_received)
         self._watcher.start()
@@ -58,8 +63,6 @@ class MacApp(QObject):
         if content_type == "text":
             ClipboardWriter.write_text(data)
         elif content_type == "image":
-            # data is raw PNG bytes from FolderWatcher; construct QImage here on
-            # the main thread where Qt GUI operations are safe.
             image = QImage()
             if image.loadFromData(data, "PNG"):
                 ClipboardWriter.write_image(image)
@@ -84,8 +87,6 @@ class MacApp(QObject):
             self._watcher.set_folder(self._config.get("watch_folder"))
 
     def _check_folder_health(self) -> None:
-        """Submit a non-blocking accessibility check to a background thread."""
-        from concurrent.futures import ThreadPoolExecutor
         executor = getattr(self, "_health_executor", None)
         if executor is None:
             self._health_executor = ThreadPoolExecutor(
@@ -103,6 +104,11 @@ class MacApp(QObject):
         if not accessible:
             _log().log("MacApp: watch folder not accessible")
         self._tray.set_error(not accessible)
+
+    def _restart_app(self) -> None:
+        _log().log("MacApp: restarting")
+        self._app._restart_requested = True
+        self._app.quit()
 
     def shutdown(self) -> None:
         _log().log("MacApp: shutting down")

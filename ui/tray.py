@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import QObject
 from PySide6.QtGui import QColor, QIcon, QPixmap, QPainter
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 
 def _make_icon(state: str) -> QIcon:
-    """Return a tray icon for the given state: 'idle', 'active', or 'error'."""
     px = QPixmap(22, 22)
     px.fill(QColor("transparent"))
     painter = QPainter(px)
@@ -24,9 +25,15 @@ def _make_icon(state: str) -> QIcon:
 
 
 class KlipTray(QObject):
-    """System tray icon with Settings and Quit actions."""
+    """System tray icon with Settings, Restart, and Quit actions."""
 
-    def __init__(self, app, on_settings, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        app,
+        on_settings: Callable[[], None],
+        on_restart: Callable[[], None] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
         super().__init__(parent)
         self._app = app
         self._error = False
@@ -35,9 +42,13 @@ class KlipTray(QObject):
         self._tray.setToolTip("Klipshare")
 
         menu = QMenu()
-        settings_action = menu.addAction("Settings…")
+        settings_action = menu.addAction("Settings\u2026")
         settings_action.triggered.connect(on_settings)
         menu.addSeparator()
+        if on_restart is not None:
+            restart_action = menu.addAction("Restart")
+            restart_action.triggered.connect(on_restart)
+            menu.addSeparator()
         quit_action = menu.addAction("Quit")
         quit_action.triggered.connect(self._app.quit)
 

@@ -2,12 +2,15 @@
 
 Uses PollingObserver so it works reliably on SMB/network mounts where
 filesystem event APIs (FSEvents on macOS, inotify on Linux) are unavailable.
+
+File reads on the shared folder use subprocess calls with timeouts so a hung
+mount never blocks a worker thread permanently.
 """
 
 from __future__ import annotations
 
 import json
-import os
+import subprocess
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
@@ -17,6 +20,10 @@ from watchdog.observers.polling import PollingObserver
 from ui.log_bus import LogBus
 
 _log = LogBus.instance
+
+# Timeouts for subprocess-based I/O on the shared mount (seconds).
+_READ_TIMEOUT_S = 5
+_ACCESS_TIMEOUT_S = 5
 
 
 class _Handler(FileSystemEventHandler):
@@ -34,10 +41,46 @@ class _Handler(FileSystemEventHandler):
         if event.is_directory:
             return
         path = Path(event.src_path)
-        # Only react to the meta file — ensures both content + meta are written
         if path.name == "klip.meta":
             _log().log(f"Watcher: event on {path.name} ({event.event_type})")
             self._callback(path.parent)
+
+
+def _subprocess_read_text(path: Path, timeout: float = _READ_TIMEOUT_S) -> str:
+    try:
+        result = subprocess.run(
+            ["cat", str(path)],
+            timeout=timeout, capture_output=True, check=True,
+        )
+        return result.stdout.decode("utf-8")
+    except subprocess.TimeoutExpired:
+        raise OSError(f"cat timed out after {timeout}s: {path}")
+    except subprocess.CalledProcessError as exc:
+        raise OSError(f"cat failed (exit {exc.returncode}): {path}")
+
+
+def _subprocess_read_bytes(path: Path, timeout: float = _READ_TIMEOUT_S) -> bytes:
+    try:
+        result = subprocess.run(
+            ["cat", str(path)],
+            timeout=timeout, capture_output=True, check=True,
+        )
+        return result.stdout
+    except subprocess.TimeoutExpired:
+        raise OSError(f"cat timed out after {timeout}s: {path}")
+    except subprocess.CalledProcessError as exc:
+        raise OSError(f"cat failed (exit {exc.returncode}): {path}")
+
+
+def _subprocess_exists(path: Path, timeout: float = _ACCESS_TIMEOUT_S) -> bool:
+    try:
+        subprocess.run(
+            ["test", "-e", str(path)],
+            timeout=timeout, capture_output=True, check=True,
+        )
+        return True
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
+        return False
 
 
 class FolderWatcher(QObject):
@@ -47,19 +90,11 @@ class FolderWatcher(QObject):
       - content_type == "text"  → data is str
       - content_type == "image" → data is bytes (raw PNG file bytes)
       - content_type == "file"  → data is str (absolute path to the local file)
-
-    Note: image data is emitted as raw bytes (not QImage) because QImage must
-    only be constructed on the Qt main thread.  Receivers should create the
-    QImage themselves on the main thread.
     """
 
     content_received = Signal(str, object)
 
-    # Poll the shared folder every second — fast enough for clipboard sync
-    # and works on all filesystem types including SMB.
     POLL_INTERVAL_S = 1.0
-
-    # Seconds to wait for the PollingObserver thread to exit on stop().
     _JOIN_TIMEOUT_S = 5.0
 
     def __init__(self, folder: str = "", parent: QObject | None = None) -> None:
@@ -101,12 +136,16 @@ class FolderWatcher(QObject):
             self._observer = None
 
     def is_accessible(self) -> bool:
-        """Return True if the watched folder exists and is readable."""
-        return (
-            self._folder is not None
-            and self._folder.is_dir()
-            and os.access(self._folder, os.R_OK)
-        )
+        if self._folder is None:
+            return False
+        try:
+            subprocess.run(
+                ["test", "-r", str(self._folder)],
+                timeout=_ACCESS_TIMEOUT_S, capture_output=True, check=True,
+            )
+            return True
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
+            return False
 
     # ------------------------------------------------------------------
     # Internal (called from PollingObserver thread)
@@ -115,7 +154,7 @@ class FolderWatcher(QObject):
     def _on_new_content(self, folder: Path) -> None:
         meta_path = folder / "klip.meta"
         try:
-            raw = meta_path.read_text(encoding="utf-8")
+            raw = _subprocess_read_text(meta_path)
             meta = json.loads(raw)
         except OSError as exc:
             _log().log(f"Watcher: could not read klip.meta — {exc}")
@@ -131,24 +170,22 @@ class FolderWatcher(QObject):
 
         if content_type == "text":
             try:
-                text = content_path.read_text(encoding="utf-8")
+                text = _subprocess_read_text(content_path)
                 _log().log(f"Watcher: emitting text ({len(text)} chars)")
                 self.content_received.emit("text", text)
             except OSError as exc:
                 _log().log(f"Watcher: could not read text content — {exc}")
 
         elif content_type == "image":
-            # Read the raw PNG bytes on the background thread.
-            # The receiver must construct QImage on the main thread.
             try:
-                image_bytes = content_path.read_bytes()
+                image_bytes = _subprocess_read_bytes(content_path)
                 _log().log(f"Watcher: emitting image bytes ({len(image_bytes)} bytes)")
                 self.content_received.emit("image", image_bytes)
             except OSError as exc:
                 _log().log(f"Watcher: could not read image content — {exc}")
 
         elif content_type == "file":
-            if content_path.exists():
+            if _subprocess_exists(content_path):
                 _log().log(f"Watcher: emitting file path {content_path}")
                 self.content_received.emit("file", str(content_path))
             else:

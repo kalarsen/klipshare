@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 from PySide6.QtWidgets import QApplication
@@ -12,6 +13,7 @@ def main() -> None:
     app.setApplicationName("Klipshare")
     app.setOrganizationName("klipshare")
     app.setQuitOnLastWindowClosed(False)
+    app._restart_requested = False
 
     if sys.platform.startswith("linux"):
         from app_linux import LinuxApp
@@ -25,6 +27,10 @@ def main() -> None:
 
     exit_code = app.exec()
     klipshare.shutdown()
+
+    if getattr(app, "_restart_requested", False):
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
     sys.exit(exit_code)
 
 
