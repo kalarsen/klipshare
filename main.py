@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import sys
 
+from PySide6.QtCore import QProcess
 from PySide6.QtWidgets import QApplication
 
 
@@ -29,7 +29,7 @@ def main() -> None:
     klipshare.shutdown()
 
     if getattr(app, "_restart_requested", False):
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        QProcess.startDetached(sys.executable, sys.argv)
 
     sys.exit(exit_code)
 
